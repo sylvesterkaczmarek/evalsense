@@ -40,18 +40,19 @@ class ModelRuntime:
         ).result()
 
     def evaluate(self, **options: Any) -> list[EvalLog]:
-        # Inspect accepts display and trace only at its synchronous entry point.
-        # Use its own display setup, including conversation concurrency limits.
-        if "display" in options or "trace" in options:
-            from inspect_ai._eval.eval import init_eval_display
+        # Only the sync wrapper accepts display and trace. Set the display
+        # first so eval_async applies its own conversation concurrency limits.
+        display = options.pop("display", None)
+        if options.pop("trace", False):
+            display = "conversation"
+        if not options.get("run_samples", True):
+            display = "none"
+        if display is not None:
+            # Inspect exposes a public display getter but no setter for eval_async.
+            # Keep this dependency local to callers requesting a display mode.
+            from inspect_ai.util._display import init_display_type  # pyright: ignore[reportPrivateImportUsage]
 
-            options["max_tasks"], options["max_samples"] = init_eval_display(
-                options.pop("display", None),
-                options.pop("trace", None),
-                options.get("max_tasks"),
-                options.get("max_samples"),
-                options.get("model"),
-            )
+            init_display_type(display)
         return self._run(eval_async(**options))
 
     def score(self, *, scorers: Scorer, **options: Any) -> EvalLog:

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from inspect_ai.model import Model, get_model
 from inspect_ai.scorer import Score, Scorer, Target, mean, scorer
 from inspect_ai.solver import TaskState, generate
+from inspect_ai.util import display_type
 from test_evaluation_reruns import RerunFixture
 
 from evalsense.evaluation import Evaluator
@@ -51,6 +52,8 @@ class ModelLoopTests(unittest.TestCase):
             loops = {}
 
             async def track(api, *args, **kwargs):
+                if api is generator.api:
+                    self.assertEqual(display_type(), "none")
                 calls.append(("use", api.model_name))
                 loops[api.model_name] = asyncio.get_running_loop()
                 return await original(api, *args, **kwargs)
