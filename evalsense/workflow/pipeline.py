@@ -20,6 +20,7 @@ from evalsense.logging import get_logger
 from evalsense.generation import ModelConfig
 from evalsense.utils.cache import fingerprint
 from evalsense.utils.files import to_safe_filename
+from evalsense.workflow._model_runtime import ModelRuntime, needs_async_close
 from evalsense.workflow.project import Project, ProjectConflictError
 
 logger = get_logger(__name__)
@@ -71,6 +72,7 @@ class Pipeline:
         self._maintain_order = maintain_order
         self._active_model_config: ModelConfig | None = None
         self._active_model: Model | None = None
+        self._model_runtime: ModelRuntime | None = None
 
     @property
     def generation_experiments(self):
@@ -99,29 +101,26 @@ class Pipeline:
 
     def _cleanup_active_model(self):
         """Cleans up the active model if it exists."""
-        if self._active_model is not None:
-            logger.info(
-                f"🧹 Cleaning up model{' ' + self._active_model_config.name if self._active_model_config else ''}."
-            )
-            self._active_model.api.close()
-            if hasattr(self._active_model.api, "_server_resolved"):
-                # FIXME: Temporary Inspect AI fix, as Inspect does not re-resolve the server after the provider is closed
-                self._active_model.api._server_resolved = False  # type: ignore
-            if hasattr(self._active_model.api, "_server") and hasattr(
-                self._active_model.api._server,  # type: ignore
-                "base_url",
-            ):
-                # FIXME: Temporary Inspect AI fix, as Inspect does not reset the base_url after the provider is closed
-                new_base_url = None
-                if (
-                    self._active_model_config
-                    and "base_url" in self._active_model_config.model_args
-                ):
-                    new_base_url = self._active_model_config.model_args["base_url"]
-                self._active_model.api._server.base_url = new_base_url  # type: ignore
-
-            self._active_model_config = None
-            self._active_model = None
+        model, config = self._active_model, self._active_model_config
+        if model is None:
+            return
+        runtime, self._model_runtime = self._model_runtime, None
+        self._active_model = None
+        self._active_model_config = None
+        logger.info(f"🧹 Cleaning up model{' ' + config.name if config else ''}.")
+        api = model.api
+        try:
+            if runtime is not None or needs_async_close(api):
+                (runtime or ModelRuntime()).close(api)
+            else:
+                api.close()
+        finally:
+            # Inspect caches the resolved server even after provider shutdown.
+            if hasattr(api, "_server_resolved"):
+                api._server_resolved = False  # type: ignore
+            server = getattr(api, "_server", None)
+            if server is not None and hasattr(server, "base_url"):
+                server.base_url = config.model_args.get("base_url") if config else None
 
     def _load_model(
         self,
@@ -156,6 +155,8 @@ class Pipeline:
 
             self._active_model_config = new_model_config
             self._active_model = new_model
+            if needs_async_close(new_model.api):
+                self._model_runtime = ModelRuntime()
 
             return new_model
 
@@ -239,7 +240,8 @@ class Pipeline:
         )
         try:
             if previous_log is None:
-                eval_logs = eval(
+                evaluate = self._model_runtime.evaluate if self._model_runtime else eval
+                eval_logs = evaluate(
                     tasks=inspect_task,
                     model=self._active_model,
                     log_dir=str(attempt_dir),
@@ -453,6 +455,7 @@ class Pipeline:
             # Safe cast, as we filtered out any None evaluators above
             evaluator = cast(Evaluator, experiment.evaluator)
             scorer = evaluator.scorer
+            score_fn = score
             if isinstance(scorer, ScorerFactory):
                 if evaluator.model_config is None:
                     logger.error(
@@ -461,6 +464,8 @@ class Pipeline:
                     )
                     continue
                 scorer = scorer.create_scorer(self._load_model(evaluator.model_config))
+                if self._model_runtime is not None:
+                    score_fn = self._model_runtime.score
 
             # Retrieve the initial evaluation log.
             init_score_log = self.project._get_log_at_revision(
@@ -475,7 +480,7 @@ class Pipeline:
             # Try scoring the model outputs in the log
             exception = None
             try:
-                score_log = score(
+                score_log = score_fn(
                     log=init_score_log,
                     scorers=scorer,
                     action="overwrite",
